@@ -1,0 +1,210 @@
+name: Build Android APK (Myket)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Version name (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+      version_code:
+        description: 'Version code integer (leave empty to auto-use run number)'
+        required: false
+        default: ''
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-android:
+    name: Build Shadow Ops APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install web dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install Capacitor packages
+        run: npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+
+      - name: Build web app (Vite)
+        run: npm run build
+
+      - name: Add or sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          else
+            npx cap sync android
+          fi
+
+      - name: Configure landscape FPS mode, WebGL acceleration, launcher icons, and version
+        env:
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          # 1. Patch AndroidManifest.xml: landscape orientation + hardware acceleration
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              txt = manifest.read_text(encoding="utf-8")
+              if "android:hardwareAccelerated" not in txt:
+                  txt = txt.replace(
+                      "<application",
+                      '<application\n        android:hardwareAccelerated="true"',
+                      1,
+                  )
+              if "android:screenOrientation" not in txt:
+                  txt = re.sub(
+                      r'(<activity[^>]*android:name="\.MainActivity")',
+                      r'\1\n            android:screenOrientation="sensorLandscape"',
+                      txt,
+                      count=1,
+                  )
+              manifest.write_text(txt, encoding="utf-8")
+              print("Patched AndroidManifest.xml")
+
+          # 2. Patch versionCode and versionName in android/app/build.gradle
+          gradle_file = Path("android/app/build.gradle")
+          ver_name = (os.environ.get("INPUT_VERSION_NAME") or "1.0.0").strip()
+          raw_code = (os.environ.get("INPUT_VERSION_CODE") or "").strip()
+          ver_code = int(raw_code) if raw_code.isdigit() and int(raw_code) > 0 else int(os.environ.get("RUN_NUMBER", "1"))
+          if gradle_file.exists():
+              gtxt = gradle_file.read_text(encoding="utf-8")
+              gtxt = re.sub(r"versionCode\s+\d+", f"versionCode {ver_code}", gtxt, count=1)
+              gtxt = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', gtxt, count=1)
+              gradle_file.write_text(gtxt, encoding="utf-8")
+              print(f"Set versionName={ver_name}, versionCode={ver_code}")
+
+          # 3. Apply Shadow Ops app icons across Android mipmap folders
+          src_icon = Path("public/pwa-512x512.png")
+          src_mask = Path("public/pwa-maskable-512x512.png")
+          im_cmd = shutil.which("magick") or shutil.which("convert")
+          if src_icon.exists() and im_cmd:
+              densities = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              fg_densities = {
+                  "mipmap-mdpi": 108,
+                  "mipmap-hdpi": 162,
+                  "mipmap-xhdpi": 216,
+                  "mipmap-xxhdpi": 324,
+                  "mipmap-xxxhdpi": 432,
+              }
+              res_dir = Path("android/app/src/main/res")
+              for folder, px in densities.items():
+                  out_dir = res_dir / folder
+                  if out_dir.is_dir():
+                      subprocess.run([im_cmd, str(src_icon), "-resize", f"{px}x{px}", str(out_dir / "ic_launcher.png")], check=False)
+                      subprocess.run([im_cmd, str(src_icon), "-resize", f"{px}x{px}", str(out_dir / "ic_launcher_round.png")], check=False)
+              fg_src = src_mask if src_mask.exists() else src_icon
+              for folder, px in fg_densities.items():
+                  out_dir = res_dir / folder
+                  if out_dir.is_dir():
+                      subprocess.run([im_cmd, str(fg_src), "-resize", f"{px}x{px}", str(out_dir / "ic_launcher_foreground.png")], check=False)
+              # Set adaptive icon background color to #0d1117
+              bg_xml = res_dir / "values" / "ic_launcher_background.xml"
+              if bg_xml.exists():
+                  bg_xml.write_text(
+                      '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0d1117</color>\n</resources>\n',
+                      encoding="utf-8",
+                  )
+              print("Updated Android launcher icons")
+          PY
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK (for quick testing)
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Build Release APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Sign Release APK for Myket (when keystore secrets are configured)
+        id: sign_apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/shadow-ops-myket-signed.apk"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > /tmp/release.keystore
+            ANDROID_SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+            BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK/build-tools/"* | sort -V | tail -n 1)
+            "$BUILD_TOOLS_DIR/zipalign" -f -v 4 "$UNSIGNED_APK" /tmp/aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks /tmp/release.keystore \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED_APK" \
+              /tmp/aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" verify "$SIGNED_APK"
+            rm -f /tmp/release.keystore /tmp/aligned.apk
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Keystore secrets not set — skipping signing (debug & unsigned release APKs will still be uploaded)."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cleanup keystore on failure
+        if: always()
+        run: rm -f /tmp/release.keystore /tmp/aligned.apk
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-ops-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload Signed Release APK (Myket-ready)
+        if: steps.sign_apk.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-ops-myket-signed-apk
+          path: android/app/build/outputs/apk/release/shadow-ops-myket-signed.apk
+          retention-days: 30
+
+      - name: Upload Unsigned Release APK
+        if: steps.sign_apk.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-ops-release-unsigned-apk
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 30
